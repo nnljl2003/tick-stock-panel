@@ -67,7 +67,7 @@ def _query(repo, files: list[str], symbols: list[str] | None) -> dict[str, tuple
         WITH ranked AS (
             SELECT symbol, date, close,
                    row_number() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
-            FROM read_parquet({_file_list_sql(files)})
+            FROM read_parquet({_file_list_sql(files)}, union_by_name=true, hive_partitioning=false)
             {where}
         )
         SELECT symbol,
@@ -127,8 +127,9 @@ def latest_two_closes(
                 full = _cache.get(full_key)
                 if full is not None and now - full[0] < _CACHE_TTL_S:
                     return {s: full[1][s] for s in norm_symbols if s in full[1]}
-        files = _partition_files(data_dir, as_of, window)
+        files: list[str] = []
         try:
+            files = _partition_files(data_dir, as_of, window)
             result = _query(repo, files, list(norm_symbols) if norm_symbols else None)
         except Exception as exc:  # noqa: BLE001 - 兜底查询失败交由调用方降级
             logger.warning("指数日线兜底查询失败 (窗口 %d 分区): %s", len(files), exc)

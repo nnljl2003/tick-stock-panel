@@ -1,3 +1,4 @@
+import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -148,8 +149,8 @@ def test_invalidate_discard_stale_clears_cache_for_sync_rebuild(monkeypatch):
     assert len(calls) == 2
 
 
-def test_failed_background_rebuild_keeps_stale_and_can_retry(monkeypatch):
-    """后台重建失败时保留旧值且保持过期态，后续请求可重试并刷新。"""
+def test_failed_background_rebuild_keeps_stale_and_can_retry(monkeypatch, caplog):
+    """后台重建失败时保留旧值、记录 warning 日志且保持过期态，后续请求可重试并刷新。"""
     calls = []
 
     def build(*args):
@@ -161,12 +162,15 @@ def test_failed_background_rebuild_keeps_stale_and_can_retry(monkeypatch):
     monkeypatch.setattr(overview, "_build_overview", build)
     assert overview.market_overview(None) == {"build": 1}
     overview._cache_ts = time.monotonic() - 100.0
-    assert overview.market_overview(None) == {"build": 1}
-    for _ in range(200):
-        time.sleep(0.01)
-        if len(calls) >= 2 and not overview._inflight:
-            break
+    with caplog.at_level(logging.WARNING, logger="app.api.overview"):
+        assert overview.market_overview(None) == {"build": 1}
+        for _ in range(200):
+            time.sleep(0.01)
+            if len(calls) >= 2 and not overview._inflight:
+                break
     assert len(calls) == 2
+    assert "后台重建总览缓存失败" in caplog.text
+    assert "unavailable" in caplog.text
     assert overview._cache == {"build": 1}
     assert overview._cache_ts < time.monotonic() - 50
     for _ in range(200):

@@ -1,6 +1,7 @@
 """市场总览聚合 API。"""
 from __future__ import annotations
 
+import logging
 import math
 import re
 import threading
@@ -15,6 +16,8 @@ from fastapi import APIRouter, Request
 from app.services.ext_data import ExtConfig, ExtConfigStore
 from app.services.index_const import CORE_INDEX_NAMES, CORE_INDEX_SYMBOLS
 from app.services.screener import ScreenerService
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/overview", tags=["overview"])
 
@@ -362,7 +365,8 @@ def _rebuild_overview(
     global _cache, _cache_key, _cache_ts
     try:
         data = _build_overview(request, as_of)
-    except BaseException as exc:  # noqa: BLE001 - 后台重建收口异常并释放 singleflight
+    except BaseException as exc:
+        logger.warning("后台重建总览缓存失败", exc_info=True)
         with _cache_lock:
             _inflight.pop(flight_key, None)
         flight.set_exception(exc)
