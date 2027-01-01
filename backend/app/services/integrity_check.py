@@ -104,7 +104,16 @@ def _scan(root: Path, days: int, assets: list[str], end: date, progress=None):
     start = end - timedelta(days=days - 1)
     confirmed_seen = {(i.table, i.day) for i in issues if i.kind != "unconfirmed"}
     checked = set()
+    known_days, known_range = _known_trading_days(root)
     for item in known:
+        day_iso = item.day.isoformat()
+        if (known_days
+                and known_range is not None
+                and known_range[0] <= day_iso <= known_range[1]
+                and day_iso not in known_days
+                and item.day <= end):
+            # 权威日历覆盖区间内的非交易日遗留 pending: 跳过重检, 交由 record_scan 剪枝。
+            continue
         if (item.table, item.day) in confirmed_seen:
             continue
         if item.kind == "thin" and item.day < start and (root / item.table / f"date={item.day}").is_dir():
@@ -119,10 +128,9 @@ def _scan(root: Path, days: int, assets: list[str], end: date, progress=None):
                 ]
                 issues.append(current)
                 confirmed_seen.add((item.table, item.day))
-        checked.add((data_integrity.TABLE_FAMILY[item.table], item.day.isoformat()))
+        checked.add((data_integrity.TABLE_FAMILY[item.table], day_iso))
     checked.update((data_integrity.TABLE_FAMILY[i.table], i.day.isoformat())
                    for i in issues if i.kind != "unconfirmed")
-    known_days, known_range = _known_trading_days(root)
     daily_health.record_scan(
         root, issues, assets=assets, start=start, end=end, checked=checked,
         known_days=known_days, known_range=known_range,
@@ -164,10 +172,12 @@ def _known_issues(root: Path, assets: list[str], end: date) -> list[data_integri
     for (asset, day), entries in grouped.items():
         raw = [e for e in entries if e["needs_raw"]]
         symbols = {e["symbol"] for e in (raw or entries)}
+        # 同日混有 thin 与其他待修类型 (如 invalid) 时, 仅所有 raw 条目全为 thin 才算 thin 日。
+        primary = next((e for e in raw if e["kind"] != "thin"), raw[0]) if raw else None
         issues.append(data_integrity.IntegrityIssue(
-            date.fromisoformat(day), ASSET_TABLES[asset], raw[0]["kind"] if raw else "recompute",
+            date.fromisoformat(day), ASSET_TABLES[asset], primary["kind"] if primary else "recompute",
             symbols=tuple(sorted(symbols)) if None not in symbols else (),
-            reason=raw[0]["reason"] if raw else "日K已校验，受影响指标或共享统计尚未完成重算",
+            reason=primary["reason"] if primary else "日K已校验，受影响指标或共享统计尚未完成重算",
         ))
     return issues
 

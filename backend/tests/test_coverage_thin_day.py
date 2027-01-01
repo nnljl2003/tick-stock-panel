@@ -343,3 +343,43 @@ def test_invalid_target_missing_one_of_two_stays_fail_closed(tmp_path, monkeypat
         assert raw_path.read_bytes() == before
     finally:
         repo.store.db.close()
+
+
+def test_mixed_thin_and_invalid_same_day_not_treated_as_thin(tmp_path, monkeypatch):
+    """同日混有 thin 与 invalid 且 thin 排在首位时, _known_issues 不得判为纯 thin。"""
+    days = _days(15)
+    for d in days:
+        _partition(tmp_path, d)
+    old_day = days[2]
+    end = days[-1]
+    today = end + timedelta(days=1)
+    a, b = "600001.SH", "600002.SH"
+
+    # 分区存在, 但 b 的价格异常; 预埋 state 中 a 为 thin (字典序在前)、b 为 invalid
+    part = tmp_path / "kline_daily" / f"date={old_day.isoformat()}"
+    pl.concat([
+        _frame(old_day, [a]),
+        _frame(old_day, [b], close=999.0),
+    ]).write_parquet(part / "part.parquet")
+    daily_health.record_issues(tmp_path, [
+        di.IntegrityIssue(old_day, "kline_daily", "thin", symbols=(a,), reason="分区标的缺失"),
+        di.IntegrityIssue(old_day, "kline_daily", "invalid", symbols=(b,), reason="价格异常"),
+    ])
+
+    known = integrity_check._known_issues(tmp_path, ["stock"], end)
+    assert len(known) == 1
+    assert known[0].kind == "invalid"
+    assert repair_daily.plan_daily_repair(known)[0].allow_missing_symbols is False
+
+    monkeypatch.setattr(di, "_trading_calendar", lambda: set(days))
+    monkeypatch.setattr(integrity_check, "cn_today", lambda: today)
+    monkeypatch.setattr(preferences, "load", lambda: {})
+
+    # 窄窗口 (old_day < start) 下不得被窗外 thin 守卫跳过, 必须重检并按 invalid 报出
+    narrow = integrity_check.run_check(
+        tmp_path, lookback_days=5, asset_types=["stock"], end_date=end,
+    )
+    matched = [r for r in narrow["issues"] if r["date"] == old_day.isoformat()]
+    assert len(matched) == 1
+    assert matched[0]["kind"] == "invalid"
+    assert matched[0]["symbols"] == [b]

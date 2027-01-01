@@ -3,7 +3,10 @@ from __future__ import annotations
 
 from datetime import date
 
-from app.services import daily_health, data_integrity, integrity_check
+import polars as pl
+import pytest
+
+from app.services import daily_health, data_integrity, integrity_check, preferences
 
 
 def _issue(day: date, kind: str = "missing") -> data_integrity.IntegrityIssue:
@@ -86,3 +89,52 @@ def test_known_trading_days_returns_none_when_calendar_unavailable(tmp_path, mon
     monkeypatch.setattr(data_integrity, "_trading_calendar", lambda: None)
 
     assert integrity_check._known_trading_days(tmp_path) == (None, None)
+
+
+def test_run_check_end_to_end_prunes_non_trading_day_missing(tmp_path, monkeypatch):
+    """端到端走完整 run_check: 权威日历覆盖范围内的非交易日 missing pending 被彻底清除并解除 409。"""
+    calendar = {date(2026, 9, 30), date(2026, 10, 8), date(2026, 10, 9)}
+    holiday_out_of_window = date(2026, 10, 2)
+    holiday_in_window = date(2026, 10, 7)
+    end = date(2026, 10, 9)
+    today = date(2026, 10, 10)
+
+    for d in calendar:
+        part = tmp_path / "kline_daily" / f"date={d.isoformat()}"
+        part.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({
+            "symbol": ["600000.SH", "600001.SH"],
+            "date": [d, d],
+            "open": [10.0, 10.0],
+            "high": [10.1, 10.1],
+            "low": [9.9, 9.9],
+            "close": [10.0, 10.0],
+            "volume": [100.0, 100.0],
+            "amount": [1000.0, 1000.0],
+            "quote_ts": pl.Series([None, None], dtype=pl.Int64),
+        }).write_parquet(part / "part.parquet")
+
+    daily_health.record_issues(tmp_path, [
+        _issue(holiday_out_of_window, "missing"),
+        _issue(holiday_in_window, "missing"),
+    ])
+    daily_health._read.cache_clear()
+    with pytest.raises(daily_health.DailyIntegrityError):
+        daily_health.assert_usable(tmp_path, "stock")
+
+    monkeypatch.setattr(data_integrity, "_trading_calendar", lambda: calendar)
+    monkeypatch.setattr(integrity_check, "cn_today", lambda: today)
+    monkeypatch.setattr(preferences, "load", lambda: {})
+
+    report = integrity_check.run_check(
+        tmp_path, lookback_days=4, asset_types=["stock"], end_date=end,
+    )
+
+    assert report["status"] == "clean"
+    report_dates = [r["date"] for r in report["issues"]]
+    assert holiday_out_of_window.isoformat() not in report_dates
+    assert holiday_in_window.isoformat() not in report_dates
+
+    daily_health._read.cache_clear()
+    assert daily_health.snapshot(tmp_path)["entries"] == []
+    daily_health.assert_usable(tmp_path, "stock")
