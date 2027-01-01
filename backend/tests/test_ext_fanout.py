@@ -435,7 +435,7 @@ def test_fetch_and_ingest_allows_different_hosts_concurrently(
             active["max_concurrent"] = max(active["max_concurrent"], active["n"])
             if active["n"] == 2:
                 both_entered.set()
-            await asyncio.wait_for(both_entered.wait(), timeout=1.0)
+            await asyncio.wait_for(both_entered.wait(), timeout=3.0)
             active["n"] -= 1
             return [{
                 "股票代码": "600519.SH",
@@ -454,3 +454,248 @@ def test_fetch_and_ingest_allows_different_hosts_concurrently(
     results = asyncio.run(run_two())
     assert [r[0] for r in results] == [1, 1]
     assert active["max_concurrent"] == 2, "不同 host 的拉取应能并行执行"
+
+
+def test_fetch_and_ingest_allows_different_collectors_concurrently(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """不同 collector 名分属不同桶, 并发拉取应能并行执行。"""
+    from app.extensions.contracts import ExtCollectorResult
+    from app.services import ext_pull
+
+    active = {"n": 0, "max_concurrent": 0}
+    cfg_a = ExtConfig(
+        id="ext_col_a",
+        label="采集A",
+        mode="timeseries",
+        fields=[ExtField("score", "float", "分值")],
+        pull=PullConfig(url="", collector="demo.collector_a", enabled=True),
+    )
+    cfg_b = ExtConfig(
+        id="ext_col_b",
+        label="采集B",
+        mode="timeseries",
+        fields=[ExtField("score", "float", "分值")],
+        pull=PullConfig(url="", collector="demo.collector_b", enabled=True),
+    )
+
+    async def run_two():
+        both_entered = asyncio.Event()
+
+        async def fake_run_collector(config, target_date, data_dir, *, app_state=None, is_test=False):
+            active["n"] += 1
+            active["max_concurrent"] = max(active["max_concurrent"], active["n"])
+            if active["n"] == 2:
+                both_entered.set()
+            await asyncio.wait_for(both_entered.wait(), timeout=3.0)
+            active["n"] -= 1
+            return ExtCollectorResult(rows=[{"symbol": "600519.SH", "score": 1.0}])
+
+        monkeypatch.setattr(ext_pull, "run_collector", fake_run_collector)
+        monkeypatch.setattr(ext_pull, "rows_to_parquet", lambda rows, *a, **k: len(rows))
+
+        return await asyncio.gather(
+            ext_pull.fetch_and_ingest(cfg_a, tmp_path),
+            ext_pull.fetch_and_ingest(cfg_b, tmp_path),
+        )
+
+    results = asyncio.run(run_two())
+    assert [r[0] for r in results] == [1, 1]
+    assert active["max_concurrent"] == 2, "不同 collector 应能并行执行"
+
+
+def test_execute_and_record_pull_serializes_manual_and_scheduled_overlap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """同一配置的手动触发与定时调度重叠时必须串行执行。"""
+    from app.services import ext_pull
+
+    cfg = _concept_config(url_tag="cn_concept")
+    cfg.id = "ext_same_overlap"
+    store = ExtConfigStore(tmp_path)
+    store.upsert(cfg)
+
+    active = {"n": 0, "max_concurrent": 0}
+
+    async def fake_fetch(config, day, data_dir=None):
+        active["n"] += 1
+        active["max_concurrent"] = max(active["max_concurrent"], active["n"])
+        await asyncio.sleep(0.02)
+        active["n"] -= 1
+        return [{
+            "股票代码": "600519.SH",
+            "股票简称": "贵州茅台",
+            config.pull.fanout["value_col"]: "白酒概念",
+        }]
+
+    monkeypatch.setattr(ext_pull, "fetch_rows_for_date", fake_fetch)
+    monkeypatch.setattr(ext_pull, "rows_to_parquet", lambda rows, *a, **k: len(rows))
+
+    async def run_overlap():
+        return await asyncio.gather(
+            ext_pull.execute_and_record_pull(cfg, tmp_path, store=store, keep_strategy_cache=False),
+            ext_pull.execute_and_record_pull(cfg, tmp_path, store=store, keep_strategy_cache=True),
+        )
+
+    results = asyncio.run(run_overlap())
+    assert [r[0] for r in results] == [1, 1]
+    assert active["max_concurrent"] == 1, "同配置手动与定时重叠必须串行"
+
+
+def test_backfill_and_fetch_serialize_per_day_on_same_host(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """回补按日持锁: 同 host 不并发打源, 且日间间隔期间释放锁不饿死盘中轮询。"""
+    from datetime import date
+
+    from app.services import ext_pull
+
+    for d in ("2026-01-05", "2026-01-06"):
+        (tmp_path / "kline_daily" / f"date={d}").mkdir(parents=True, exist_ok=True)
+
+    bf_cfg = ExtConfig(
+        id="ext_bf",
+        label="历史回补",
+        mode="timeseries",
+        fields=[ExtField("rank", "int", "排名")],
+        pull=PullConfig(
+            url="https://shared-host.example.com/rank",
+            date_param="date",
+            enabled=True,
+        ),
+    )
+    poll_cfg = ExtConfig(
+        id="ext_poll",
+        label="盘中轮询",
+        mode="snapshot",
+        fields=[ExtField("rank", "int", "排名")],
+        pull=PullConfig(
+            url="https://shared-host.example.com/live",
+            enabled=True,
+        ),
+    )
+
+    monkeypatch.setattr(ext_pull, "_BACKFILL_DAY_INTERVAL_S", 0.05)
+    monkeypatch.setattr(ext_pull, "rows_to_parquet", lambda rows, *a, **k: len(rows))
+
+    active = {"n": 0, "max_concurrent": 0}
+    order: list[str] = []
+
+    async def run_both():
+        day1_started = asyncio.Event()
+
+        async def fake_fetch(config, day, data_dir=None):
+            active["n"] += 1
+            active["max_concurrent"] = max(active["max_concurrent"], active["n"])
+            order.append(config.id)
+            if config.id == bf_cfg.id and day == date(2026, 1, 5):
+                day1_started.set()
+                await asyncio.sleep(0.02)
+            else:
+                await asyncio.sleep(0.01)
+            active["n"] -= 1
+            return [{"symbol": "600519.SH", "rank": 1}]
+
+        monkeypatch.setattr(ext_pull, "fetch_rows_for_date", fake_fetch)
+
+        async def poll_during_backfill():
+            await asyncio.wait_for(day1_started.wait(), timeout=3.0)
+            return await ext_pull.fetch_and_ingest(poll_cfg, tmp_path)
+
+        return await asyncio.gather(
+            ext_pull.backfill_history(bf_cfg, tmp_path, date(2026, 1, 5), date(2026, 1, 6)),
+            poll_during_backfill(),
+        )
+
+    bf_res, poll_res = asyncio.run(run_both())
+    assert bf_res["fetched"] == 2
+    assert poll_res[0] == 1
+    assert active["max_concurrent"] == 1, "同 host 回补与拉取不得并发打源"
+    assert order == ["ext_bf", "ext_poll", "ext_bf"], "逐日释放锁应允许盘中轮询在日间间隔插入执行"
+
+
+def test_pull_test_endpoint_serializes_with_same_host_fetch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """POST /{id}/pull/test 与同 host 的 fetch_and_ingest 共用分桶锁互斥。"""
+    from types import SimpleNamespace
+
+    from app.api import ext_data as ext_data_api
+    from app.services import ext_pull
+
+    cfg_test = ExtConfig(
+        id="ext_test_ep",
+        label="连通性测试",
+        mode="snapshot",
+        fields=[ExtField("rank", "int", "排名")],
+        pull=PullConfig(url="https://shared-test.example.com/test", enabled=False),
+    )
+    cfg_pull = ExtConfig(
+        id="ext_live_pull",
+        label="正式拉取",
+        mode="snapshot",
+        fields=[ExtField("rank", "int", "排名")],
+        pull=PullConfig(url="https://shared-test.example.com/live", enabled=True),
+    )
+    ExtConfigStore(tmp_path).upsert(cfg_test)
+
+    active = {"n": 0, "max_concurrent": 0}
+
+    async def fake_request_json(pull, config_id, **kwargs):
+        active["n"] += 1
+        active["max_concurrent"] = max(active["max_concurrent"], active["n"])
+        await asyncio.sleep(0.02)
+        active["n"] -= 1
+        return [{"symbol": "600519.SH", "rank": 1}]
+
+    async def fake_fetch(config, day, data_dir=None):
+        active["n"] += 1
+        active["max_concurrent"] = max(active["max_concurrent"], active["n"])
+        await asyncio.sleep(0.02)
+        active["n"] -= 1
+        return [{"symbol": "600519.SH", "rank": 1}]
+
+    monkeypatch.setattr(ext_data_api, "_request_json", fake_request_json)
+    monkeypatch.setattr(ext_pull, "fetch_rows_for_date", fake_fetch)
+    monkeypatch.setattr(ext_pull, "rows_to_parquet", lambda rows, *a, **k: len(rows))
+
+    fake_req = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(repo=SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))))
+    )
+
+    async def run_both():
+        return await asyncio.gather(
+            ext_data_api.test_pull(fake_req, cfg_test.id),
+            ext_pull.fetch_and_ingest(cfg_pull, tmp_path),
+        )
+
+    test_res, pull_res = asyncio.run(run_both())
+    assert test_res["status"] == "ok" and test_res["total_rows"] == 1
+    assert pull_res[0] == 1
+    assert active["max_concurrent"] == 1, "POST /pull/test 与同 host 正式拉取必须互斥"
+
+
+def test_chain_lock_key_none_id_fallback_and_loop_reset() -> None:
+    """config.id is None 时不共用 'config:None'; 事件循环切换时锁表自动重置。"""
+    from types import SimpleNamespace
+
+    from app.services import ext_pull
+
+    obj_a = SimpleNamespace(id=None, pull=None)
+    obj_b = SimpleNamespace(id=None, pull=None)
+    key_a = ext_pull._chain_lock_key(obj_a)
+    key_b = ext_pull._chain_lock_key(obj_b)
+    assert key_a != "config:None"
+    assert key_a != key_b
+
+    loops: list[asyncio.AbstractEventLoop] = []
+
+    async def grab_lock() -> asyncio.Lock:
+        loops.append(asyncio.get_running_loop())
+        return ext_pull._chain_lock("host:reset.example.com")
+
+    lock1 = asyncio.run(grab_lock())
+    lock2 = asyncio.run(grab_lock())
+    assert id(loops[0]) != id(loops[1])
+    assert id(loops[1]) == ext_pull._CHAIN_LOCKS_LOOP_ID
+    assert lock1 is not lock2

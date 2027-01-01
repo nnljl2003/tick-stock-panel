@@ -5,7 +5,6 @@ import asyncio
 import json
 import logging
 import threading
-import weakref
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -576,9 +575,11 @@ async def run_collector(
     return result
 
 
-_CHAIN_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
-    weakref.WeakKeyDictionary()
-)
+# 普通字典 + loop 变更时整体重置: 生产 Docker 用 uvicorn[standard](Linux 默认 uvloop.Loop,
+# Cython 类可能不支持 weakref), 且 CPython asyncio.Lock.acquire 会强引用 loop 导致
+# WeakKeyDictionary 弱键永不回收; 按当前运行 loop 的 id 重置可同时规避兼容与测试隔离问题。
+_CHAIN_LOCKS: dict[str, asyncio.Lock] = {}
+_CHAIN_LOCKS_LOOP_ID: int | None = None
 
 
 def _chain_lock_key(config: ExtConfig) -> str:
@@ -592,19 +593,19 @@ def _chain_lock_key(config: ExtConfig) -> str:
         netloc = urlsplit(url).netloc.lower()
         if netloc:
             return f"host:{netloc}"
-    return f"config:{getattr(config, 'id', id(config))}"
+    return f"config:{getattr(config, 'id', None) or id(config)}"
 
 
 def _chain_lock(key: str) -> asyncio.Lock:
-    loop = asyncio.get_running_loop()
-    bucket = _CHAIN_LOCKS.get(loop)
-    if bucket is None:
-        bucket = {}
-        _CHAIN_LOCKS[loop] = bucket
-    lock = bucket.get(key)
+    global _CHAIN_LOCKS, _CHAIN_LOCKS_LOOP_ID
+    loop_id = id(asyncio.get_running_loop())
+    if loop_id != _CHAIN_LOCKS_LOOP_ID:
+        _CHAIN_LOCKS = {}
+        _CHAIN_LOCKS_LOOP_ID = loop_id
+    lock = _CHAIN_LOCKS.get(key)
     if lock is None:
         lock = asyncio.Lock()
-        bucket[key] = lock
+        _CHAIN_LOCKS[key] = lock
     return lock
 
 
@@ -793,13 +794,16 @@ async def _backfill_history(
     rows_written = 0
     failed: list[dict] = []
     consecutive_429 = 0  # 连续限流天数 (重试成功即清零); 达到阈值中止本次回补
+    lock_key = _chain_lock_key(config)
     for i, d in enumerate(days):
         part = _day_partition(data_dir, config.id, d)
         if part.exists():
             skipped += 1
             continue
         try:
-            rows = await fetch_rows_for_date(config, d)
+            # 逐日持锁而非整段回补持锁: 防止同源并发打源, 同时日间间隔与 429 退避期间让出锁, 避免饿死秒级盘中轮询
+            async with _chain_lock(lock_key):
+                rows = await fetch_rows_for_date(config, d)
             consecutive_429 = 0
             if not rows:
                 empty += 1  # 该日无数据 (服务端未归档), 不是错误
@@ -824,7 +828,8 @@ async def _backfill_history(
                     break
                 await asyncio.sleep(_BACKFILL_429_WAIT_S)
                 try:
-                    rows = await fetch_rows_for_date(config, d)
+                    async with _chain_lock(lock_key):
+                        rows = await fetch_rows_for_date(config, d)
                     consecutive_429 = 0
                     if not rows:
                         empty += 1

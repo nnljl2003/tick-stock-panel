@@ -41,6 +41,8 @@ from app.services.ext_data import (
 from app.services.ext_data_schema import CreateExtReq, FieldDef, PullConfigReq
 from app.services.ext_data_schema import PullAuthReq as PullAuthReq
 from app.services.ext_pull import (
+    _chain_lock,
+    _chain_lock_key,
     _request_json,
     execute_and_record_pull,
     pull_scheduler,
@@ -1428,10 +1430,11 @@ async def test_pull(request: Request, config_id: str):
     pull = config.pull
     if pull.collector:
         try:
-            result = await run_collector(
-                config, cn_today(), _data_dir(request),
-                app_state=request.app.state, is_test=True,
-            )
+            async with _chain_lock(_chain_lock_key(config)):
+                result = await run_collector(
+                    config, cn_today(), _data_dir(request),
+                    app_state=request.app.state, is_test=True,
+                )
             rows = list(result.rows)
             return {
                 "status": "skipped" if result.skipped_reason else ("partial" if result.partial_errors else "ok"),
@@ -1448,7 +1451,8 @@ async def test_pull(request: Request, config_id: str):
     from app.services.ext_pull import _apply_field_map, _extract_rows
 
     try:
-        data = await _request_json(pull, config.id)
+        async with _chain_lock(_chain_lock_key(config)):
+            data = await _request_json(pull, config.id)
         rows = _extract_rows(data, pull.response_path)
         preview = _apply_field_map(rows[:5], pull.field_map)
         return {
