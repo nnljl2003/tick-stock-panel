@@ -18,7 +18,7 @@ ASSET_LABELS = {"stock": "股票", "etf": "ETF", "index": "指数"}
 KIND_LABELS = {
     "missing": "日期缺失", "snapshot": "盘中快照未定版", "corrupt": "文件损坏或为空",
     "invalid": "日K数值异常", "unconfirmed": "缺失日期待核实",
-    "recompute": "依赖指标待重算",
+    "recompute": "依赖指标待重算", "thin": "分区标的缺失",
 }
 
 
@@ -61,6 +61,28 @@ def _repairable(issue: data_integrity.IntegrityIssue) -> bool:
     return issue.kind != "unconfirmed" and "目录以外" not in issue.reason
 
 
+def _known_trading_days(root: Path) -> tuple[set[str] | None, tuple[str, str] | None]:
+    """权威交易日集合及覆盖区间; 日历不可用时返回 (None, None) 绝不剪枝。"""
+    calendar = data_integrity._trading_calendar()
+    if not calendar:
+        return None, None
+    days = {d.isoformat() for d in calendar}
+    known_range = (min(calendar).isoformat(), max(calendar).isoformat())
+    for table in ASSET_TABLES.values():
+        base = root / table
+        if not base.is_dir():
+            continue
+        for part in base.glob("date=*"):
+            stamp = part.name[5:]
+            if part.is_dir() and len(stamp) == 10:
+                try:
+                    date.fromisoformat(stamp)
+                except ValueError:
+                    continue
+                days.add(stamp)
+    return days, known_range
+
+
 def _scan(root: Path, days: int, assets: list[str], end: date, progress=None):
     if not 1 <= days <= 366 or not assets or not set(assets).issubset(ASSET_TABLES):
         raise ValueError("请选择资产类型和 1～366 天的检查范围")
@@ -85,6 +107,9 @@ def _scan(root: Path, days: int, assets: list[str], end: date, progress=None):
     for item in known:
         if (item.table, item.day) in confirmed_seen:
             continue
+        if item.kind == "thin" and item.day < start and (root / item.table / f"date={item.day}").is_dir():
+            # 覆盖度缺失需邻域上下文判定; 窗外旧 thin 不按单分区 inspect 结果清掉 needs_raw。
+            continue
         if item.day < start or not (root / item.table / f"date={item.day}").is_dir():
             current = data_integrity.inspect_daily_partition(root, item.table, item.day)
             if current:
@@ -97,7 +122,11 @@ def _scan(root: Path, days: int, assets: list[str], end: date, progress=None):
         checked.add((data_integrity.TABLE_FAMILY[item.table], item.day.isoformat()))
     checked.update((data_integrity.TABLE_FAMILY[i.table], i.day.isoformat())
                    for i in issues if i.kind != "unconfirmed")
-    daily_health.record_scan(root, issues, assets=assets, start=start, end=end, checked=checked)
+    known_days, known_range = _known_trading_days(root)
+    daily_health.record_scan(
+        root, issues, assets=assets, start=start, end=end, checked=checked,
+        known_days=known_days, known_range=known_range,
+    )
     seen = {(i.table, i.day) for i in issues if i.kind != "unconfirmed"}
     for item in _known_issues(root, assets, end):
         if (item.table, item.day) not in seen:

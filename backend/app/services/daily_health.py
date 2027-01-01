@@ -85,8 +85,15 @@ def record_issues(root: Path, issues) -> None:
 
 
 def record_scan(root: Path, issues, *, assets: list[str], start: date, end: date,
-                checked: set[tuple[str, str]] | None = None) -> None:
-    """显式复检传入实际核对过的 (资产, 日期)，避免把未检查到的旧记录当成正常。"""
+                checked: set[tuple[str, str]] | None = None,
+                known_days: set[str] | None = None,
+                known_range: tuple[str, str] | None = None) -> None:
+    """显式复检传入实际核对过的 (资产, 日期)，避免把未检查到的旧记录当成正常。
+
+    known_days (有依据的交易日 ISO 集合, 空/None 时不剪枝) 配合 known_range
+    (权威日历覆盖区间) 用于清理非交易日遗留 pending; 仅剪枝落在 known_range 内
+    的非交易日, 保护早于日历覆盖期的历史合法 pending。
+    """
     found = _issue_entries(issues)
     with _LOCK:
         old = snapshot(root)
@@ -94,6 +101,11 @@ def record_scan(root: Path, issues, *, assets: list[str], start: date, end: date
         for entry in old["entries"]:
             key = _key(entry)
             if key in found:
+                continue
+            if (known_days
+                    and entry["asset_type"] in assets
+                    and (known_range is None or known_range[0] <= entry["day"] <= known_range[1])
+                    and entry["day"] not in known_days):
                 continue
             entry = dict(entry)
             verified = (key[:2] in checked if checked is not None
