@@ -860,7 +860,7 @@ def _clear_data_impl(request: Request):
     # 清除 Overview 总览聚合结果缓存 (5s TTL) 与指数收盘兜底缓存
     from app.api.overview import invalidate_overview_cache
     from app.services import index_quote_cache
-    invalidate_overview_cache()
+    invalidate_overview_cache(discard_stale=True)
     index_quote_cache.invalidate()
 
     # 刷新 DuckDB 视图（空 parquet 目录也需要重新挂载）——
@@ -1044,7 +1044,7 @@ def refresh_cache(request: Request) -> dict:
     # 清除 Overview 总览聚合结果缓存 + 指数收盘兜底缓存 + Screener 历史 TTL 缓存
     from app.api.overview import invalidate_overview_cache
     from app.services import index_quote_cache
-    invalidate_overview_cache()
+    invalidate_overview_cache(discard_stale=True)
     index_quote_cache.invalidate()
     from app.services.screener import ScreenerService
     ScreenerService.clear_history_cache()

@@ -29,16 +29,20 @@ _cache_generation = 0
 _inflight: dict[tuple[int, str], Future] = {}
 
 
-def invalidate_overview_cache() -> None:
-    """清空总览聚合结果缓存。
+def invalidate_overview_cache(*, discard_stale: bool = False) -> None:
+    """使总览聚合结果缓存过期。
 
-    清除数据后调用, 避免看板在 TTL 窗口内继续返回旧的聚合结果。
+    默认保留旧值作 stale-while-revalidate（行情刷新高频调用时避免前台阻塞重算）；
+    清数据或手动刷新缓存时传 discard_stale=True 彻底丢弃旧快照。
     """
     global _cache, _cache_key, _cache_ts, _cache_generation
     with _cache_lock:
-        _cache = None
-        _cache_key = None
-        _cache_ts = 0.0
+        if discard_stale:
+            _cache = None
+            _cache_key = None
+            _cache_ts = 0.0
+        elif _cache is not None:
+            _cache_ts = 0.0
         _cache_generation += 1
 
 
@@ -346,9 +350,40 @@ def _build_overview(request: Request, as_of: date | None = None) -> dict:
     )
 
 
+def _rebuild_overview(
+    request: Request,
+    as_of: date | None,
+    generation: int,
+    flight_key: tuple[int, str],
+    flight: Future,
+    cache_key: str,
+) -> None:
+    """后台重建总览缓存 (stale-while-revalidate 单飞工作线程)。"""
+    global _cache, _cache_key, _cache_ts
+    try:
+        data = _build_overview(request, as_of)
+    except BaseException as exc:  # noqa: BLE001 - 后台重建收口异常并释放 singleflight
+        with _cache_lock:
+            _inflight.pop(flight_key, None)
+        flight.set_exception(exc)
+        return
+    with _cache_lock:
+        # A refresh may have invalidated this build while it was running.
+        if generation == _cache_generation:
+            _cache = data
+            _cache_key = cache_key
+            _cache_ts = time.monotonic()
+        _inflight.pop(flight_key, None)
+    flight.set_result(data)
+
+
 @router.get("/market")
 def market_overview(request: Request, as_of: date | None = None):
-    """总览页单次请求聚合数据，避免前端拉全市场明细后再计算。"""
+    """总览页单次请求聚合数据，避免前端拉全市场明细后再计算。
+
+    采用 stale-while-revalidate: 命中过期旧值时立即返回并在后台单飞重建;
+    冷启动或 discard_stale 清空后保持同步构建。
+    """
     global _cache, _cache_key, _cache_ts
     now = time.monotonic()
     cache_key = as_of.isoformat() if as_of else "latest"
@@ -356,6 +391,7 @@ def market_overview(request: Request, as_of: date | None = None):
     with _cache_lock:
         if _cache is not None and _cache_key == cache_key and (now - _cache_ts) < _CACHE_TTL:
             return _cache
+        stale = _cache if (_cache is not None and _cache_key == cache_key) else None
         generation = _cache_generation
         flight_key = (generation, cache_key)
         flight = _inflight.get(flight_key)
@@ -363,6 +399,19 @@ def market_overview(request: Request, as_of: date | None = None):
         if leader:
             flight = Future()
             _inflight[flight_key] = flight
+    if stale is not None:
+        if leader:
+            try:
+                threading.Thread(
+                    target=_rebuild_overview,
+                    args=(request, as_of, generation, flight_key, flight, cache_key),
+                    name="overview-rebuild",
+                    daemon=True,
+                ).start()
+            except RuntimeError:
+                with _cache_lock:
+                    _inflight.pop(flight_key, None)
+        return stale
     if not leader:
         return flight.result()
     # Both computation and follower waits stay outside the cache lock.
@@ -378,7 +427,7 @@ def market_overview(request: Request, as_of: date | None = None):
         if generation == _cache_generation:
             _cache = data
             _cache_key = cache_key
-            _cache_ts = now
+            _cache_ts = time.monotonic()
         _inflight.pop(flight_key, None)
     flight.set_result(data)
     return data

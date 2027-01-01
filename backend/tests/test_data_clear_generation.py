@@ -56,7 +56,7 @@ def _stub_clear_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(job_store, "clear", lambda: None)
     monkeypatch.setattr(alert_store, "clear", lambda _data_dir: None)
     monkeypatch.setattr(ScreenerService, "clear_history_cache", lambda: None)
-    monkeypatch.setattr(overview, "invalidate_overview_cache", lambda: None)
+    monkeypatch.setattr(overview, "invalidate_overview_cache", lambda **_kwargs: None)
     monkeypatch.setattr(data_api, "invalidate_data_cache", lambda _table=None, **_kwargs: None)
     # 重置重任务执行槽, 隔离其他测试可能残留的持有者
     monkeypatch.setattr(pipeline_jobs, "_run_slot_owner", None)
@@ -303,3 +303,23 @@ def test_clear_discards_status_snapshot_and_rejects_inflight_old_statistics(tmp_
             thread.join(2)
             assert not thread.is_alive()
     assert cache.snapshot(loaders, is_busy=lambda: True)["daily"] is None
+
+
+def test_clear_data_discards_stale_overview_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """清数据必须以 discard_stale=True 清空总览旧快照，避免 SWR 返回已删数据。"""
+    from app.api import overview
+
+    _stub_clear_side_effects(monkeypatch)
+    seen: list[dict[str, object]] = []
+    real_invalidate = overview.invalidate_overview_cache
+
+    def spy_invalidate(**kwargs):
+        seen.append(dict(kwargs))
+        return real_invalidate(**kwargs)
+
+    monkeypatch.setattr(overview, "invalidate_overview_cache", spy_invalidate)
+    data_api.clear_data(_request(_RepoStub(tmp_path)))
+    assert seen == [{"discard_stale": True}]

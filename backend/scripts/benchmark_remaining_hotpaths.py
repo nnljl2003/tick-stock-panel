@@ -79,7 +79,7 @@ def overview_benchmark() -> dict:
 
     counts, durations = [], []
     for _ in range(7):
-        overview.invalidate_overview_cache()
+        overview.invalidate_overview_cache(discard_stale=True)
         barrier = threading.Barrier(8)
         builds = []
 

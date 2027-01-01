@@ -10,9 +10,9 @@ from app.api import overview
 
 @pytest.fixture(autouse=True)
 def reset_cache():
-    overview.invalidate_overview_cache()
+    overview.invalidate_overview_cache(discard_stale=True)
     yield
-    overview.invalidate_overview_cache()
+    overview.invalidate_overview_cache(discard_stale=True)
 
 
 def test_concurrent_cold_requests_share_one_build(monkeypatch):
@@ -93,18 +93,84 @@ def test_different_dates_build_independently(monkeypatch):
         assert list(pool.map(lambda day: overview.market_overview(None, day), days)) == [{"date": d} for d in days]
 
 
-def test_slow_build_does_not_extend_existing_freshness_window(monkeypatch):
-    now, calls = [100.0], []
-    monkeypatch.setattr(overview.time, "monotonic", lambda: now[0])
+def test_expired_cache_serves_stale_and_rebuilds_in_background(monkeypatch):
+    """TTL 过期后立即返回旧值并在后台单飞重建，建好后切换新值。"""
+    calls = []
 
     def build(*args):
         calls.append(1)
-        now[0] += 2.0
+        time.sleep(0.05)
         return {"build": len(calls)}
 
     monkeypatch.setattr(overview, "_build_overview", build)
     assert overview.market_overview(None) == {"build": 1}
-    now[0] = 104.0
+    overview._cache_ts = time.monotonic() - 100.0
     assert overview.market_overview(None) == {"build": 1}
-    now[0] = 105.0
+    for _ in range(200):
+        time.sleep(0.01)
+        if overview.market_overview(None) == {"build": 2}:
+            break
     assert overview.market_overview(None) == {"build": 2}
+    assert len(calls) == 2
+
+
+def test_invalidate_keeps_stale_value_for_stale_while_revalidate(monkeypatch):
+    """默认 invalidate 保留旧值供 SWR 立即返回，同时后台重建。"""
+    calls = []
+    monkeypatch.setattr(
+        overview,
+        "_build_overview",
+        lambda *a: (calls.append(1), {"build": len(calls)})[1],
+    )
+    assert overview.market_overview(None) == {"build": 1}
+    overview.invalidate_overview_cache()
+    assert overview._cache == {"build": 1}
+    assert overview.market_overview(None) == {"build": 1}
+    for _ in range(200):
+        time.sleep(0.01)
+        if overview.market_overview(None) == {"build": 2}:
+            break
+    assert overview.market_overview(None) == {"build": 2}
+
+
+def test_invalidate_discard_stale_clears_cache_for_sync_rebuild(monkeypatch):
+    """discard_stale=True 彻底清空旧值，后续请求同步重建而非返回旧值。"""
+    calls = []
+    monkeypatch.setattr(
+        overview,
+        "_build_overview",
+        lambda *a: (calls.append(1), {"build": len(calls)})[1],
+    )
+    assert overview.market_overview(None) == {"build": 1}
+    overview.invalidate_overview_cache(discard_stale=True)
+    assert overview._cache is None
+    assert overview.market_overview(None) == {"build": 2}
+    assert len(calls) == 2
+
+
+def test_failed_background_rebuild_keeps_stale_and_can_retry(monkeypatch):
+    """后台重建失败时保留旧值且保持过期态，后续请求可重试并刷新。"""
+    calls = []
+
+    def build(*args):
+        calls.append(1)
+        if len(calls) == 2:
+            raise ValueError("unavailable")
+        return {"build": len(calls)}
+
+    monkeypatch.setattr(overview, "_build_overview", build)
+    assert overview.market_overview(None) == {"build": 1}
+    overview._cache_ts = time.monotonic() - 100.0
+    assert overview.market_overview(None) == {"build": 1}
+    for _ in range(200):
+        time.sleep(0.01)
+        if len(calls) >= 2 and not overview._inflight:
+            break
+    assert len(calls) == 2
+    assert overview._cache == {"build": 1}
+    assert overview._cache_ts < time.monotonic() - 50
+    for _ in range(200):
+        time.sleep(0.01)
+        if overview.market_overview(None) == {"build": 3}:
+            break
+    assert overview.market_overview(None) == {"build": 3}
