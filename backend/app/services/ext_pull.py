@@ -5,12 +5,14 @@ import asyncio
 import json
 import logging
 import threading
+import weakref
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta, timezone
 from functools import reduce
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -574,6 +576,38 @@ async def run_collector(
     return result
 
 
+_CHAIN_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _chain_lock_key(config: ExtConfig) -> str:
+    """按目标源分桶串行：同 host / 同采集器排队，避免不同源互相饿死。"""
+    pull = getattr(config, "pull", None)
+    collector = getattr(pull, "collector", None) if pull is not None else None
+    if collector:
+        return f"collector:{collector}"
+    url = getattr(pull, "url", None) if pull is not None else None
+    if isinstance(url, str) and url:
+        netloc = urlsplit(url).netloc.lower()
+        if netloc:
+            return f"host:{netloc}"
+    return f"config:{getattr(config, 'id', id(config))}"
+
+
+def _chain_lock(key: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    bucket = _CHAIN_LOCKS.get(loop)
+    if bucket is None:
+        bucket = {}
+        _CHAIN_LOCKS[loop] = bucket
+    lock = bucket.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        bucket[key] = lock
+    return lock
+
+
 async def fetch_and_ingest(
     config: ExtConfig,
     data_dir,
@@ -589,58 +623,59 @@ async def fetch_and_ingest(
     Returns:
         PullOutcome(rows_written, date_str, status=..., message=..., partial_errors=...)
     """
-    # 同上: 落盘分区按北京日期, 否则 UTC 容器在北京时间 08:00 之前写的是前一天。
-    day = target_date or cn_today()
-    pull = getattr(config, "pull", None)
-    if pull is not None and getattr(pull, "collector", None):
-        result = await run_collector(
-            config, day, data_dir, app_state=app_state, is_test=False,
-        )
-        if result.skipped_reason:
-            return PullOutcome(
-                0,
-                day.isoformat(),
-                status="skipped",
-                message=result.skipped_reason,
+    async with _chain_lock(_chain_lock_key(config)):
+        # 同上: 落盘分区按北京日期, 否则 UTC 容器在北京时间 08:00 之前写的是前一天。
+        day = target_date or cn_today()
+        pull = getattr(config, "pull", None)
+        if pull is not None and getattr(pull, "collector", None):
+            result = await run_collector(
+                config, day, data_dir, app_state=app_state, is_test=False,
             )
-        rows = list(result.rows)
-        if not rows and not result.allow_empty:
-            raise ValueError(result.message or "采集到的行数为 0")
-        n = await run_ext_data_io(
-            rows_to_parquet,
-            rows,
-            config,
-            data_dir,
-            snapshot_date=day,
-            keep_strategy_cache=keep_strategy_cache,
-            allow_empty=result.allow_empty,
-            replace_partition=result.replace_partition,
-        )
-        if result.partial_errors:
-            err_summary = "; ".join(result.partial_errors[:3])
-            base_msg = result.message or f"{n} rows @ {day.isoformat()}"
+            if result.skipped_reason:
+                return PullOutcome(
+                    0,
+                    day.isoformat(),
+                    status="skipped",
+                    message=result.skipped_reason,
+                )
+            rows = list(result.rows)
+            if not rows and not result.allow_empty:
+                raise ValueError(result.message or "采集到的行数为 0")
+            n = await run_ext_data_io(
+                rows_to_parquet,
+                rows,
+                config,
+                data_dir,
+                snapshot_date=day,
+                keep_strategy_cache=keep_strategy_cache,
+                allow_empty=result.allow_empty,
+                replace_partition=result.replace_partition,
+            )
+            if result.partial_errors:
+                err_summary = "; ".join(result.partial_errors[:3])
+                base_msg = result.message or f"{n} rows @ {day.isoformat()}"
+                return PullOutcome(
+                    n,
+                    day.isoformat(),
+                    status="partial",
+                    message=f"{base_msg} | 部分失败: {err_summary}",
+                    partial_errors=result.partial_errors,
+                )
             return PullOutcome(
                 n,
                 day.isoformat(),
-                status="partial",
-                message=f"{base_msg} | 部分失败: {err_summary}",
-                partial_errors=result.partial_errors,
+                status="success",
+                message=result.message or f"{n} rows @ {day.isoformat()}",
             )
-        return PullOutcome(
-            n,
-            day.isoformat(),
-            status="success",
-            message=result.message or f"{n} rows @ {day.isoformat()}",
-        )
 
-    rows = await fetch_rows_for_date(config, day, data_dir)
-    if not rows:
-        raise ValueError("提取到的行数为 0")
-    n = await run_ext_data_io(
-        rows_to_parquet, rows, config, data_dir, snapshot_date=day,
-        keep_strategy_cache=keep_strategy_cache,
-    )
-    return PullOutcome(n, day.isoformat(), status="success", message=f"{n} rows @ {day.isoformat()}")
+        rows = await fetch_rows_for_date(config, day, data_dir)
+        if not rows:
+            raise ValueError("提取到的行数为 0")
+        n = await run_ext_data_io(
+            rows_to_parquet, rows, config, data_dir, snapshot_date=day,
+            keep_strategy_cache=keep_strategy_cache,
+        )
+        return PullOutcome(n, day.isoformat(), status="success", message=f"{n} rows @ {day.isoformat()}")
 
 
 async def execute_and_record_pull(

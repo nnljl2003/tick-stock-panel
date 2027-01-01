@@ -368,3 +368,89 @@ def test_fanout_429_uses_quota_window_backoff(mock_http, monkeypatch: pytest.Mon
 
     assert any("新能源汽车" in r["所属概念"] for r in rows)
     assert sleeps and max(sleeps) >= 30.0
+
+
+# ---- 拉取链按目标 host / 采集器分桶串行 ----
+
+
+def test_fetch_and_ingest_serializes_same_host_across_configs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """同 host 的不同配置并发拉取时必须排队串行, 不并发打源。"""
+    import app.services.ext_pull as ext_pull
+
+    active = {"n": 0, "max_concurrent": 0}
+
+    async def fake_fetch(config, day, data_dir=None):
+        active["n"] += 1
+        active["max_concurrent"] = max(active["max_concurrent"], active["n"])
+        await asyncio.sleep(0.02)
+        active["n"] -= 1
+        return [{
+            "股票代码": "600519.SH",
+            "股票简称": "贵州茅台",
+            config.pull.fanout["value_col"]: "白酒概念",
+        }]
+
+    monkeypatch.setattr(ext_pull, "fetch_rows_for_date", fake_fetch)
+    monkeypatch.setattr(ext_pull, "rows_to_parquet", lambda rows, *a, **k: len(rows))
+
+    cfg_a = _concept_config(url_tag="cn_concept")
+    cfg_a.id = "ext_gn_a"
+    cfg_b = _concept_config(url_tag="industry")
+    cfg_b.id = "ext_gn_b"
+
+    async def run_two():
+        return await asyncio.gather(
+            ext_pull.fetch_and_ingest(cfg_a, tmp_path),
+            ext_pull.fetch_and_ingest(cfg_b, tmp_path),
+        )
+
+    results = asyncio.run(run_two())
+    assert [r[0] for r in results] == [1, 1]
+    assert active["max_concurrent"] == 1, "同 host 不同配置的拉取必须排队串行"
+
+
+def test_fetch_and_ingest_allows_different_hosts_concurrently(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """不同 host 的配置并发拉取互不阻塞, 可同时执行。"""
+    import app.services.ext_pull as ext_pull
+
+    active = {"n": 0, "max_concurrent": 0}
+
+    cfg_a = _concept_config(url_tag="cn_concept")
+    cfg_a.id = "ext_host_a"
+    cfg_a.pull.url = f"https://host-a.example.com{_CATALOG}?tag=cn_concept"
+
+    cfg_b = _concept_config(url_tag="industry")
+    cfg_b.id = "ext_host_b"
+    cfg_b.pull.url = f"https://host-b.example.com{_CATALOG}?tag=industry"
+
+    async def run_two():
+        both_entered = asyncio.Event()
+
+        async def fake_fetch(config, day, data_dir=None):
+            active["n"] += 1
+            active["max_concurrent"] = max(active["max_concurrent"], active["n"])
+            if active["n"] == 2:
+                both_entered.set()
+            await asyncio.wait_for(both_entered.wait(), timeout=1.0)
+            active["n"] -= 1
+            return [{
+                "股票代码": "600519.SH",
+                "股票简称": "贵州茅台",
+                config.pull.fanout["value_col"]: "白酒概念",
+            }]
+
+        monkeypatch.setattr(ext_pull, "fetch_rows_for_date", fake_fetch)
+        monkeypatch.setattr(ext_pull, "rows_to_parquet", lambda rows, *a, **k: len(rows))
+
+        return await asyncio.gather(
+            ext_pull.fetch_and_ingest(cfg_a, tmp_path),
+            ext_pull.fetch_and_ingest(cfg_b, tmp_path),
+        )
+
+    results = asyncio.run(run_two())
+    assert [r[0] for r in results] == [1, 1]
+    assert active["max_concurrent"] == 2, "不同 host 的拉取应能并行执行"
