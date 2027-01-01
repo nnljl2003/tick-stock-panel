@@ -152,6 +152,8 @@ class WriterMixin:
         if df.is_empty():
             return
         self._write_daily_partition(df, "kline_index_daily")
+        from app.services import index_quote_cache
+        index_quote_cache.invalidate()
 
     def append_index_enriched(self, df: pl.DataFrame) -> None:
         """按日分区写入指数 enriched 数据。磁盘仅写入通用基础行情窄表。"""
@@ -365,6 +367,9 @@ class WriterMixin:
         out = base / f"date={ds}" / "part.parquet"
         out.parent.mkdir(parents=True, exist_ok=True)
         self._optimistic_upsert_partition(out, df, None)
+        if asset_type == "index":
+            from app.services import index_quote_cache
+            index_quote_cache.invalidate()
 
     def _with_instrument_metadata(self, asset_type: str, df: pl.DataFrame) -> pl.DataFrame:
         """补齐实时内存缓存所需的维表字段；这些字段不会写入 enriched 分区。"""
@@ -442,6 +447,9 @@ class WriterMixin:
         df_sorted = df.sort(["symbol", "date"])
         with self._write_lock:
             self._atomic_write_parquet(df_sorted, out)
+        if asset_type == "index":
+            from app.services import index_quote_cache
+            index_quote_cache.invalidate()
 
     def flush_live_enriched(self, df: pl.DataFrame) -> None:
         """覆写当天 kline_daily_enriched 分区 (实时 enriched 落盘, 非merge)。

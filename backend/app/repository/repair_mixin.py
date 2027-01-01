@@ -68,6 +68,9 @@ class RepairMixin:
             for path in paths:
                 if path != out:
                     path.unlink()
+        if asset_type == "index":
+            from app.services import index_quote_cache
+            index_quote_cache.invalidate()
 
     def validate_daily_repair_target(self, asset_type: str, day: date) -> None:
         self._validate_repair_path(self.store.data_dir / daily_dirname(asset_type) / f"date={day}")

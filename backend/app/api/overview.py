@@ -246,32 +246,15 @@ def _index_quotes(request: Request, as_of: date | None = None) -> list[dict]:
     if not rows:
         repo = getattr(request.app.state, "repo", None)
         if repo:
-            placeholders = ", ".join("?" for _ in CORE_INDEX_SYMBOLS)
-            try:
-                db_rows = repo.execute_all(
-                    f"""
-                    WITH ranked AS (
-                        SELECT symbol, date, close,
-                               row_number() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
-                        FROM kline_index_daily
-                        WHERE symbol IN ({placeholders})
-                          AND (? IS NULL OR date <= ?)
-                    ), latest AS (
-                        SELECT symbol,
-                               max(CASE WHEN rn = 1 THEN date END) AS date,
-                               max(CASE WHEN rn = 1 THEN close END) AS last_price,
-                               max(CASE WHEN rn = 2 THEN close END) AS prev_close
-                        FROM ranked
-                        WHERE rn <= 2
-                        GROUP BY symbol
-                    )
-                    SELECT symbol, date, last_price, prev_close
-                    FROM latest
-                    """,
-                    [*CORE_INDEX_SYMBOLS, as_of, as_of],
-                )
-            except Exception:  # noqa: BLE001
-                db_rows = []
+            from app.services import index_quote_cache
+
+            latest = index_quote_cache.latest_two_closes(
+                repo, list(CORE_INDEX_SYMBOLS), as_of=as_of,
+            )
+            db_rows = [
+                (symbol, dt, last_price, prev_close)
+                for symbol, (dt, last_price, prev_close) in latest.items()
+            ]
             for symbol, dt, last_price, prev_close in db_rows:
                 change_amount = None
                 change_pct = None

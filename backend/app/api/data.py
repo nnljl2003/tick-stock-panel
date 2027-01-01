@@ -857,9 +857,11 @@ def _clear_data_impl(request: Request):
     from app.services.screener import ScreenerService
     ScreenerService.clear_history_cache()
 
-    # 清除 Overview 总览聚合结果缓存 (5s TTL)
+    # 清除 Overview 总览聚合结果缓存 (5s TTL) 与指数收盘兜底缓存
     from app.api.overview import invalidate_overview_cache
+    from app.services import index_quote_cache
     invalidate_overview_cache()
+    index_quote_cache.invalidate()
 
     # 刷新 DuckDB 视图（空 parquet 目录也需要重新挂载）——
     # 委托给 repository 的唯一权威实现, 覆盖全部视图 (此前这里内联的副本漏了几张)。
@@ -1039,9 +1041,11 @@ def refresh_cache(request: Request) -> dict:
     repo = request.app.state.repo
     repo.clear_cache()
     repo.refresh_cache()
-    # 清除 Overview 总览聚合结果缓存 + Screener 历史 TTL 缓存
+    # 清除 Overview 总览聚合结果缓存 + 指数收盘兜底缓存 + Screener 历史 TTL 缓存
     from app.api.overview import invalidate_overview_cache
+    from app.services import index_quote_cache
     invalidate_overview_cache()
+    index_quote_cache.invalidate()
     from app.services.screener import ScreenerService
     ScreenerService.clear_history_cache()
     logger.info("refresh-cache: Polars 缓存已重建")
